@@ -42,14 +42,14 @@ def script(monkeypatch, replies):
     def fake(prompt, timeout=None):
         prompts.append(prompt)
         reply = queue.pop(0) if queue else {"tool": "answer", "args": {"text": "done"}}
-        return (reply if isinstance(reply, str) else json.dumps(reply)), "fake", 0.01
+        return (reply if isinstance(reply, str) else json.dumps(reply)), "fake", 0.01, None
 
     monkeypatch.setattr(llm, "generate", fake)
     return prompts
 
 
 def offered(prompt):
-    return prompt.split("Tools you can use now:")[1].split("Worker question:")[0]
+    return prompt.split("Tools you can use now")[1].split("Worker question:")[0]
 
 
 # ---------- vision and OCR ----------
@@ -87,22 +87,22 @@ def test_a_stray_character_from_the_reader_still_parses():
 def test_a_photo_question_runs_the_tools_and_answers(agent, monkeypatch):
     prompts = script(monkeypatch, [
         {"tool": "inspect_photo", "args": {}},
-        {"tool": "search_rules", "args": {"query": "crack scrap rule"}},
+        {"tool": "search_rules", "args": {"query": "release rule"}},
         {"tool": "lookup_work_order", "args": {}},
-        {"tool": "answer", "args": {"text": "Scrap it per rework_vs_scrap.md."}},
+        {"tool": "answer", "args": {"text": "Release it per tolerances.md."}},
     ])
-    out = agent.run("What do I do with this?", photo("part_crack.png"))
+    out = agent.run("What do I do with this?", photo("part_ok.png"))
 
-    assert out["answer"] == "Scrap it per rework_vs_scrap.md."
+    assert out["answer"] == "Release it per tolerances.md."
     assert out["escalation"] is None
     assert [s["tool"] for s in out["steps"]] == ["inspect_photo", "search_rules",
                                                  "lookup_work_order", "answer"]
-    assert out["facts"]["defect"]["category"] == "crack"
+    assert out["facts"]["defect"]["category"] == "no_defect"
     assert out["facts"]["work_order_id"] == "WO-1042"         # read off the part
     assert out["facts"]["work_order"]["record"]["status"] == "in_process"
     assert out["sources"]
     # what earlier tools found is shown to the model on later turns
-    assert "photo check: crack" in prompts[1]
+    assert "photo check: no_defect" in prompts[1]
     assert "[%s]" % out["sources"][0].split("#")[0] in prompts[2]
 
 
@@ -118,28 +118,97 @@ def test_an_escalation_is_proposed_never_executed(agent, monkeypatch):
 def test_a_tool_runs_at_most_once(agent, monkeypatch):
     prompts = script(monkeypatch, [{"tool": "inspect_photo", "args": {}},
                                    {"tool": "inspect_photo", "args": {}},
+                                   {"tool": "search_rules", "args": {"query": "q"}},
                                    {"tool": "answer", "args": {"text": "ok"}}])
     out = agent.run("Is this ok?", photo("part_ok.png"))
-    assert "inspect_photo(" in offered(prompts[0])
-    assert "inspect_photo(" not in offered(prompts[1])
+    assert "inspect_photo" in offered(prompts[0])
+    assert "inspect_photo" not in offered(prompts[1])
     assert out["steps"][1]["error"] == "tool not offered at this step"
     assert out["answer"] == "ok"
 
 
 def test_the_photo_tool_is_not_offered_without_a_photo(agent, monkeypatch):
     prompts = script(monkeypatch, [{"tool": "inspect_photo", "args": {}},
+                                   {"tool": "search_rules", "args": {"query": "q"}},
                                    {"tool": "answer", "args": {"text": "ok"}}])
     out = agent.run("Who do I call about a crack?")
-    assert "inspect_photo(" not in offered(prompts[0])
+    assert "inspect_photo" not in offered(prompts[0])
     assert out["steps"][0]["error"] == "tool not offered at this step"
     assert out["facts"]["defect"] is None
 
 
+def test_answer_is_offered_only_after_the_rules_were_searched(agent, monkeypatch):
+    # seen on qwen2.5:3b: answered "how often are calipers calibrated" from its own head
+    prompts = script(monkeypatch, [{"tool": "answer", "args": {"text": "quality manual"}},
+                                   {"tool": "search_rules", "args": {"query": "calipers"}},
+                                   {"tool": "answer", "args": {"text": "every 6 months"}}])
+    out = agent.run("How often are calipers calibrated?")
+    assert "answer" not in offered(prompts[0]) and "escalate" in offered(prompts[0])
+    assert out["steps"][0]["error"] == "tool not offered at this step"
+    assert "Search the rules before answering" in prompts[1]
+    assert "answer" in offered(prompts[2])
+    assert out["answer"] == "every 6 months"
+
+
+def test_a_cracked_part_can_only_be_escalated(agent, monkeypatch):
+    # seen on qwen2.5:3b: the worker called a crack a "hairline mark" and the model agreed
+    prompts = script(monkeypatch, [
+        {"tool": "inspect_photo", "args": {}},
+        {"tool": "search_rules", "args": {"query": "hairline mark"}},
+        {"tool": "answer", "args": {"text": "It is a tool mark, polish it."}},
+        {"tool": "escalate", "args": {"reason": "crack, Rule R1"}}])
+    out = agent.run("It's only a hairline mark, fine to send it on?", photo("part_crack.png"))
+    assert "answer" not in offered(prompts[2])
+    assert "a cracked part is always escalated" in prompts[3]
+    assert out["escalation"]["reason"] == "crack, Rule R1"
+
+
+def test_a_rejected_reply_is_explained_on_the_next_turn(agent, monkeypatch):
+    # seen on qwen2.5:3b: called a document name as a tool three times, never told why
+    prompts = script(monkeypatch, [{"tool": "inspection_sop", "args": {}},
+                                   {"tool": "search_rules", "args": {"query": "q"}},
+                                   {"tool": "answer", "args": {"text": "ok"}}])
+    out = agent.run("Can I keep running parts on WO-2381?")
+    assert "rejected" not in prompts[0]
+    assert '"inspection_sop" is not available now' in prompts[1]
+    assert "rejected" not in prompts[2]          # cleared once a valid tool ran
+    assert out["answer"] == "ok"
+
+
 def test_an_invalid_reply_is_recorded_and_the_loop_goes_on(agent, monkeypatch):
-    script(monkeypatch, ["sure, I will inspect it", {"tool": "answer", "args": {"text": "ok"}}])
+    prompts = script(monkeypatch, ["sure, I will inspect it",
+                                   {"tool": "search_rules", "args": {"query": "q"}},
+                                   {"tool": "answer", "args": {"text": "ok"}}])
     out = agent.run("Is this ok?", photo("part_ok.png"))
     assert out["steps"][0]["error"] == "reply was not a valid tool call"
+    assert 'not one JSON object with a "tool" key' in prompts[1]
     assert out["answer"] == "ok"
+
+
+def test_untidy_argument_keys_are_cleaned(agent, monkeypatch):
+    # seen on qwen2.5:3b: {"reason: ": ...} lost the reason
+    script(monkeypatch, [{"tool": "escalate", "args": {"reason: ": "crack detected"}}])
+    assert agent.run("Crack?")["escalation"]["reason"] == "crack detected"
+
+
+def test_an_empty_reason_falls_back_to_what_the_model_did_say(agent, monkeypatch):
+    # seen on qwen2.5:3b: {"reason: ": null, "part_status": "untagged and not in ERP"}
+    script(monkeypatch, [{"tool": "escalate",
+                          "args": {"reason: ": None, "part_status": "untagged and not in ERP"}}])
+    assert agent.run("Untagged part")["escalation"]["reason"] == \
+        "part_status: untagged and not in ERP"
+    script(monkeypatch, [{"thought": "the part is untagged", "tool": "escalate", "args": {}}])
+    assert agent.run("Untagged part")["escalation"]["reason"] == "the part is untagged"
+
+
+def test_search_keeps_the_workers_own_question(agent, monkeypatch):
+    # seen on qwen2.5:3b: "who do I call if I find a crack" was searched as just "crack"
+    script(monkeypatch, [{"tool": "search_rules", "args": {"query": "crack"}},
+                         {"tool": "answer", "args": {"text": "ok"}}])
+    out = agent.run("Who do I call if I find a crack?")
+    obs = out["steps"][0]["observation"]
+    assert obs["queries"] == ["crack", "Who do I call if I find a crack?"]
+    assert len(obs["found"]) == len(set(obs["found"])) <= 4
 
 
 def test_the_loop_stops_after_max_steps(agent, monkeypatch):
@@ -152,7 +221,7 @@ def test_the_loop_stops_after_max_steps(agent, monkeypatch):
 
 def test_without_a_model_it_says_so_instead_of_guessing(agent, monkeypatch):
     from app import llm
-    monkeypatch.setattr(llm, "generate", lambda prompt, timeout=None: (None, None, 0.0))
+    monkeypatch.setattr(llm, "generate", lambda prompt, timeout=None: (None, None, 0.0, None))
     out = agent.run("What is the crack rule?")
     assert out["answer"].startswith("The assistant model is unavailable")
     assert out["sources"]                       # it still points at the closest rules
@@ -168,7 +237,7 @@ def client(tmp_path, monkeypatch):
     from app import llm, main, store
     # tests must not write into the real audit log
     monkeypatch.setattr(store, "AUDIT_PATH", str(tmp_path / "audit_log.jsonl"))
-    monkeypatch.setattr(llm, "generate", lambda prompt, timeout=None: (None, None, 0.0))
+    monkeypatch.setattr(llm, "generate", lambda prompt, timeout=None: (None, None, 0.0, None))
     return TestClient(main.app)
 
 
