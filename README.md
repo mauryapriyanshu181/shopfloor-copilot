@@ -16,22 +16,6 @@ against ~840 chunks of real OSHA and FAA documents and a final recount on 300 qu
 See [Retrieval evaluation](#retrieval-evaluation) and its
 [key takeaways](#key-takeaways).
 
-## What changed on 2026-11-24
-
-- **Simpler agent.** The agent is now a plain loop over three tools. Everything that
-  was not needed to answer a question was removed. Rule search uses a fixed top 4
-  sections, a number chosen from the retrieval eval.
-- **Bigger rule book.** 7 new plant documents, taking it from 4 documents (14 sections)
-  to 11 documents (51 sections), written to overlap on purpose ("crack" appears in the
-  moulding guide, "scratch" in material handling) so search has to rank, not just match.
-- **Retrieval evaluation.** 300 labelled questions; TF-IDF, BM25, semantic search and
-  two hybrid methods; recall, precision, MRR and MAP at several k.
-- **Hybrid search with contextual headers** is now the default (0.3 × BM25 + 0.7 ×
-  semantic), replacing word matching (TF-IDF). It came out best on 300 questions.
-- **Ingestion pipeline for real documents.** OSHA regulations (eCFR XML) and an FAA
-  advisory circular (PDF) are downloaded, parsed, chunked and quality-checked into 839
-  chunks, used to stress-test retrieval.
-
 ## Setup
 
 Install the two outside tools:
@@ -107,7 +91,7 @@ curl -s http://localhost:8000/transactions/PASTE_ID_HERE | python -m json.tool
 | `sources` | the rule sections that were retrieved |
 | `steps` | every step the agent took, in order, with its reason and any error |
 | `config` | model, search method, contextual headers on or off, top k |
-| `llm_calls` | one entry per model call, with its latency |
+| `llm_calls` | one entry per model call, with its latency and token counts |
 | `latency_s` | how long the whole call took |
 | `transaction_id` | the ID for looking it up again |
 
@@ -124,10 +108,25 @@ found so far, and the tools it can still use. It replies with one JSON object:
 | `answer(text)` | final reply, naming the documents each rule came from |
 | `escalate(reason)` | proposes a hand-over to the shift supervisor; nothing is actioned |
 
-Each tool runs at most once, and the photo tool is not offered when no photo was sent:
-a small model will otherwise keep asking for the same thing. A reply that is not valid
-JSON, or names a tool that is not on offer, is recorded and the loop moves on. At most
-5 steps.
+**Which tools the model may pick is decided in code, not in the prompt.** Trial runs on
+the 3B model showed it ignores prompt rules under pressure: told a crack was "only a
+hairline mark", it agreed and sent the part to polishing. So each turn the menu is
+built from what has happened so far:
+
+- each tool runs at most once, and the photo tool is not offered without a photo;
+- `answer` is offered only after the rules have been searched, so no answer comes from
+  the model's own head;
+- once the photo check finds a crack, `answer` is withdrawn: the part can only be
+  escalated, whatever the worker says about it;
+- `escalate` is always on offer, so the agent can always stop safely.
+
+The menu shows each tool's arguments as JSON, because the model copies what it sees
+(`escalate(reason)` came back as `{"reason: ": ...}`); argument keys are tidied, and an
+escalation never goes out without a reason. A rejected reply (invalid JSON, or a tool not
+on offer) is explained to the model on its next turn, so it can correct itself instead
+of repeating the mistake. Rule search runs with both the model's query and the worker's
+own question, fused by rank, because the model tends to shorten a question until it
+loses what was asked ("who do I call if I find a crack?" became "crack"). At most 5 steps.
 
 **The photo** (`app/vision.py`). The part is separated from the background, then
 searched for straight lines. A line darker than the part is a crack, a brighter one is a
@@ -400,7 +399,7 @@ Conclusions:
 | | |
 |---|---|
 | **Settled** | Search is hybrid: 0.3 × BM25 + 0.7 × semantic with contextual headers, top 4. Best on 300 questions, on the plant's rule book and with 840 chunks of distractors. Keyword-only search is clearly worse. |
-| **Open** | Whether the model answers better with 4 sections or 8 (an agent-eval question). |
+| **Open** | Whether the model answers better with 4 sections or 8. That needs an answer-quality eval (an LLM judge, e.g. Ragas), not a retrieval one. |
 | **Known gap** | "Who do I call about a crack?" never retrieves the Contacts section: it lists names and extensions and never mentions cracks. No search method fixes it; next experiment: LLM-written context for each chunk (Anthropic-style contextual retrieval). |
 
 ### Key takeaways
@@ -464,11 +463,14 @@ real), 8 heading-only fragments and 5 number tables dropped, 13 table-like chunk
 pytest tests/ -q
 ```
 
-41 tests, about 7 seconds, no Ollama needed (agent tests script the model's replies):
+47 tests, about 25 seconds, no Ollama needed (agent tests script the model's replies):
 
 - the four defect types and the stamp reading
 - the agent loop: tool flow, each tool once, the photo tool hidden without a photo,
   invalid replies, the step limit, model unavailable, escalations never executed
+- the guardrails, each tied to a failure seen on the 3B model: no answer before a
+  search, a crack can only be escalated, rejected replies explained, untidy argument
+  keys, an escalation reason always given, the worker's question kept in the search
 - the API
 - BM25 against hand-computed values, RRF and weighted fusion, the metrics (MAP@4
   included), and that every label matches exactly one section
@@ -485,13 +487,17 @@ pytest tests/ -q
   reported separately, and a test split is held out. Round 4 showed the first 53
   questions flattered semantic search. Questions from real workers would make the eval
   stronger still.
-- **The agent itself is not evaluated yet.** Retrieval is; whether the model escalates
-  every crack is the next eval to build.
-- **There is no guardrail on the model's decisions.** The plan is to measure how often
-  the model escalates a crack first, and add a rule only if the numbers show it is needed.
+- **Retrieval is evaluated; answers are not.** The guardrails above come from failures
+  seen in trial runs on the 3B model and are covered by tests, but how often the agent
+  ends a case correctly, and whether its answers are faithful to the rules, is not
+  measured. That is the next step: an end-to-end agent eval and an LLM-judged answer
+  eval.
+- **Single letters are dropped from keyword search.** "Face A" is searched as "face",
+  so the section saying Face A is a sealing face ranks 8th for "scratch on Face A",
+  outside the top 4.
 
 ## Why I built it this way
 
-See [DECISIONS.md](DECISIONS.md). It was written before the changes of 2026-11-24; the
-parts on word-matching search and on tuning the number of rule sections from ratings
-are out of date. The evaluation above supersedes them.
+See [DECISIONS.md](DECISIONS.md) for the original design notes. Its parts on
+word-matching search and on tuning the number of rule sections from ratings predate the
+retrieval evaluation, which supersedes them.

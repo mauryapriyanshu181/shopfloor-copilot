@@ -9,7 +9,8 @@ LATENCY_CEILING_S = float(os.environ.get("LATENCY_CEILING_S", "15"))
 
 
 def generate(prompt, timeout=None):
-    """Returns (text, model_used, latency). text is None if the call failed or timed out."""
+    """Returns (text, model_used, latency, tokens). text is None if the call failed or
+    timed out. tokens is {"prompt": n, "output": n} as counted by Ollama, or None."""
     timeout = timeout or LATENCY_CEILING_S
     t0 = time.time()
     try:
@@ -21,6 +22,8 @@ def generate(prompt, timeout=None):
             timeout=timeout,
         )
         resp.raise_for_status()
-        return resp.json()["response"].strip(), PRIMARY_MODEL, time.time() - t0
+        body = resp.json()
+        tokens = {"prompt": body.get("prompt_eval_count", 0), "output": body.get("eval_count", 0)}
+        return body["response"].strip(), PRIMARY_MODEL, time.time() - t0, tokens
     except Exception:
-        return None, None, time.time() - t0
+        return None, None, time.time() - t0, None
